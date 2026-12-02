@@ -106,6 +106,20 @@ final class OutcomeFeedbackTests: XCTestCase {
         XCTAssertFalse(feedback.needsAttention)
     }
 
+    func testAProblemOutsideASessionIsNotifiedWithItsTextAndFallsBackLikeADiscard() {
+        feedback.notifyProblem("Não foi possível registrar Ctrl+Shift+D — use Iniciar e Parar")
+
+        XCTAssertEqual(notifier.posts.map(\.title), ["Dictation Mac"])
+        XCTAssertEqual(notifier.posts.map(\.body), ["Não foi possível registrar Ctrl+Shift+D — use Iniciar e Parar"])
+        XCTAssertEqual(clipboard.copies, [])
+
+        notifier.delivers = false
+        feedback.notifyProblem("Atalho não ativado: microfone negado")
+        XCTAssertEqual(notifier.posts.count, 2, "problems are never coalesced away")
+        XCTAssertEqual(beeps, 1)
+        XCTAssertTrue(feedback.needsAttention)
+    }
+
     func testUnauthorizedNotificationsBeepAndFlagTheStatusItemUntilTheMenuOpens() {
         notifier.delivers = false
         var changes = 0

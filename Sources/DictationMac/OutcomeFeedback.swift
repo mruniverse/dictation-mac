@@ -98,11 +98,21 @@ final class OutcomeFeedback: NSObject {
         clearAttention()
     }
 
+    /// A problem outside a session's outcome — for example, the shortcut could not be turned on.
+    /// `text` is a reason only, never a transcript, key or window name.
+    func notifyProblem(_ text: String) {
+        post(text)
+    }
+
     private func notify(_ reason: DiscardReason, _ body: String) {
         guard reason != .cancelled, reason != .transcriptionDeclined else { return }
         let time = now()
         if let last = lastNotified, last.reason == reason, time - last.at < Self.coalescingInterval { return }
         lastNotified = (reason, time)
+        post(body)
+    }
+
+    private func post(_ body: String) {
         let epoch = attentionEpoch
         notifier.post(title: Self.title, body: body) { [weak self] delivered in
             guard let self, !delivered else { return }
