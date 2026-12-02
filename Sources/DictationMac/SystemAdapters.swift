@@ -1,7 +1,7 @@
 import AVFoundation
 import DictationCore
 
-/// Prompts only when the status is undetermined, i.e. after the user chose Iniciar.
+/// Prompts only when the status is undetermined, i.e. after the user chose Iniciar or Ativar atalho global.
 struct SystemMicrophonePermission: MicrophonePermission {
     func requestAccess(_ completion: @escaping @Sendable @MainActor (Bool) -> Void) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {

@@ -20,7 +20,8 @@ public protocol PushToTalkCapture: AnyObject, Sendable {
 
 public enum PushToTalkEvent: Sendable { case pressed, released }
 
-/// Initially off. Activation requires an observed release before the first accepted press.
+/// Initially off. Activation requires an observed release before the first accepted press, unless
+/// the caller observed the key up when activating.
 @MainActor
 public final class PushToTalk {
     public private(set) var registration: UUID?
@@ -59,10 +60,16 @@ public final class PushToTalk {
         else { DispatchQueue.main.async { cancel() } }
     }
 
-    /// Use a fresh adapter generation. Reconfiguration consumes a release, never assumes keys are up.
-    public func activate(registration: UUID) {
+    /// Use a fresh adapter generation; any held session of the previous one is discarded first.
+    /// Pass `keyIsDown: false` only when the chord's key was observed up after registering: the
+    /// first press then records. Otherwise (down or not observed) a release must come first.
+    public func activate(registration: UUID, keyIsDown: Bool = true) {
         deactivate()
         self.registration = registration
+        if !keyIsDown {
+            isPressed = false
+            isArmed = true
+        }
     }
 
     /// Call on disable, suspension, registration error and shutdown. Never resumes automatically.
