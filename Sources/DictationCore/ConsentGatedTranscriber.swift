@@ -1,10 +1,11 @@
 import Foundation
 
 /// Hands audio to the provider only after the user's explicit decisions, checked in this order:
-/// consent for the destination, a key in memory for this run (saved or explicitly loaded in the
-/// settings; the gate never consults the Keychain), and — for the first clip after consent — a
-/// confirmation that names the clip. Consent and key are checked again after a "yes". Any refusal
-/// fails without calling the provider.
+/// consent for the destination, a key in memory for this run, and — for the first clip after
+/// consent — a confirmation that names the clip. With consent and no key yet, the clip waits for
+/// this run's one read of the saved key (see `CloudSettings.awaitKey`); the gate itself never
+/// touches the Keychain. Consent and key are checked again after the read and after a "yes". Any
+/// refusal fails without calling the provider.
 @MainActor
 public final class ConsentGatedTranscriber: Transcriber {
     /// Asks the user to confirm the first upload of a clip lasting `duration` seconds, without
@@ -19,6 +20,9 @@ public final class ConsentGatedTranscriber: Transcriber {
     private let consent: CloudConsent
     private let session: SessionAPIKey
     private let confirmFirstSend: FirstSendConfirmation
+    /// Holds a clip that finds no key in memory until a read of the saved key answers, then calls
+    /// `resume`; false when there is no read to wait for. Set by the composition.
+    var awaitKey: @MainActor (_ resume: @escaping @MainActor () -> Void) -> Bool = { _ in false }
     /// Clips that may still be on their way; ended ones are dropped lazily.
     private var sends: [GatedSend] = []
 
@@ -38,23 +42,35 @@ public final class ConsentGatedTranscriber: Transcriber {
         _ audio: CapturedAudio,
         completion: @escaping @Sendable @MainActor (Result<String, Error>) -> Void
     ) -> TranscriptionCancellation {
-        if let refusal {
-            completion(.failure(refusal))
+        if consent.state == .notGranted {
+            completion(.failure(TranscriptionError.consentRequired))
             return .finished
         }
-        let send = GatedSend(completion: completion)
+        let send = GatedSend(audio, completion: completion)
         sends.removeAll { $0.isEnded }
         sends.append(send)
-        if consent.state == .awaitingFirstSend { ask(audio, send) } else { send.start(audio, on: provider) }
+        proceed(send)
         return TranscriptionCancellation { send.cancel() }
     }
 
-    /// Stops every clip still on its way — question withdrawn, request cancelled — and reports
-    /// `refusal` for it. For revoking consent and removing the key.
+    /// Stops every clip still on its way — waiting for the key, question withdrawn, request
+    /// cancelled — and reports `refusal` for it. For revoking consent and removing the key.
     func refuseAll(_ refusal: TranscriptionError) {
         let pending = sends
         sends = []
         for send in pending { send.end(.failure(refusal)) }
+    }
+
+    /// Consent, then this run's key — waiting for its read if there is one to wait for — then the
+    /// first-send question. Runs again when the read answers; an ended clip goes no further.
+    private func proceed(_ send: GatedSend) {
+        guard let audio = send.audio else { return }
+        if consent.state != .notGranted, session.status == .notLoaded,
+           awaitKey({ [weak self] in self?.proceed(send) }) {
+            return
+        }
+        if let refusal { return send.end(.failure(refusal)) }
+        if consent.state == .awaitingFirstSend { ask(audio, send) } else { send.start(audio, on: provider) }
     }
 
     /// Why nothing may be sent now, if so: consent first, then this run's key.
@@ -83,19 +99,22 @@ public final class ConsentGatedTranscriber: Transcriber {
     }
 }
 
-/// One clip on its way through the gate: question, if any, then provider. Ends once; after that,
-/// answers and provider results are ignored.
+/// One clip on its way through the gate: wait for the key, if needed, question, if any, then
+/// provider. Ends once; after that, answers and provider results are ignored and the audio is let go.
 @MainActor
 private final class GatedSend {
     private enum Step { case checked, asking, sending, ended }
 
     private var step = Step.checked
+    /// The clip, until the send ends.
+    private(set) var audio: CapturedAudio?
     private let completion: @Sendable @MainActor (Result<String, Error>) -> Void
     private var question: TranscriptionCancellation?
     private var request: TranscriptionCancellation?
     private var providerAnswered = false
 
-    init(completion: @escaping @Sendable @MainActor (Result<String, Error>) -> Void) {
+    init(_ audio: CapturedAudio, completion: @escaping @Sendable @MainActor (Result<String, Error>) -> Void) {
+        self.audio = audio
         self.completion = completion
     }
 
@@ -143,6 +162,7 @@ private final class GatedSend {
     private func close() -> Bool {
         guard step != .ended else { return false }
         step = .ended
+        audio = nil
         let (question, request) = (self.question, self.request)
         self.question = nil
         self.request = nil
@@ -154,8 +174,8 @@ private final class GatedSend {
 
 /// The app's only cloud path: OpenAI behind consent, this run's key and the first-send
 /// confirmation, with the settings that load, save or remove the key and withdraw consent. Only the
-/// settings touch the Keychain — on the keychain queue, on the user's explicit actions; the gate
-/// and the provider use the key kept in memory for this run.
+/// settings touch the Keychain, on the keychain queue: on the user's explicit actions, and once per
+/// run for the first clip that needs the key. The provider uses the key kept in memory.
 @MainActor
 public struct CloudTranscription {
     public let transcriber: Transcriber
@@ -188,9 +208,8 @@ public struct CloudTranscription {
             session: session,
             confirmFirstSend: confirmFirstSend
         )
-        return CloudTranscription(
-            transcriber: gate,
-            settings: CloudSettings(consent: consent, keys: keys, queue: queue, gate: gate, session: session)
-        )
+        let settings = CloudSettings(consent: consent, keys: keys, queue: queue, gate: gate, session: session)
+        gate.awaitKey = { [weak settings] resume in settings?.awaitKey(resume) ?? false }
+        return CloudTranscription(transcriber: gate, settings: settings)
     }
 }

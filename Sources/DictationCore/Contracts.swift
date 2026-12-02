@@ -84,7 +84,8 @@ public enum TranscriptionError: Error, Equatable, Sendable {
     case declined
     /// No credential configured; nothing was sent.
     case missingCredential
-    /// No key was saved or explicitly loaded in this run; the Keychain was not consulted. Nothing was sent.
+    /// No key in memory for this run and no read to wait for: this run's automatic read was already
+    /// spent, or a save or removal came first. Nothing was sent.
     case credentialNotLoaded
     /// The keychain refused the lookup or the read (locked, access denied, damaged item): whether
     /// a key exists is unknown, so this is never reported as a missing key. Nothing was sent.

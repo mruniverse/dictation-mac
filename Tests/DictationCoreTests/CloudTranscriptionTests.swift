@@ -18,6 +18,7 @@ final class ConsentGateTests: XCTestCase {
     private var confirmer: FakeConfirmer!
     private var provider: FakeTranscriber!
     private var settings: CloudSettings!
+    private var gate: Transcriber!
     private var controller: CaptureController!
 
     override func setUp() async throws {
@@ -35,6 +36,7 @@ final class ConsentGateTests: XCTestCase {
             keys: keys, consent: consent, confirmFirstSend: confirmer.confirmation, queue: queue
         ) { _ in self.provider }
         settings = cloud.settings
+        gate = cloud.transcriber
         controller = CaptureController(
             permission: permission, capture: capture, scheduler: scheduler, transcriber: cloud.transcriber
         )
@@ -88,17 +90,150 @@ final class ConsentGateTests: XCTestCase {
         XCTAssertTrue(provider.received.isEmpty)
     }
 
-    // MARK: This run's key: the Keychain is read only on an explicit load, never by a clip
+    // MARK: This run's key: read once, by the first clip that needs it, or on an explicit load
 
-    func testConsentWithoutALoadedKeyNeverAsksSendsOrTouchesTheKeychain() {
+    func testFirstClipWithConsentReadsTheSavedKeyOnceOnTheQueueThenAsksAndLaterClipsReadNothing() {
+        consent.grant()
+        queue.holds = true
+
+        recordAndStop()
+
+        XCTAssertEqual(keys.calls, [], "the read waits on the keychain queue, off the clip's path")
+        XCTAssertEqual(queue.pendingCount, 1)
+        XCTAssertTrue(settings.isWaitingForKeychain)
+        XCTAssertEqual(controller.phase, .processing, "the clip waits for the read")
+        XCTAssertTrue(confirmer.asked.isEmpty, "consent, then key, then the question")
+        queue.drain()
+
+        XCTAssertEqual(keys.calls, [.read])
+        XCTAssertEqual(settings.keyStatus, .loaded)
+        XCTAssertEqual(confirmer.asked, [2.0])
+        confirmer.answer(true)
+        provider.complete(.success("primeiro"))
+        recordAndStop(seconds: 1.0)
+        provider.complete(.success("segundo"), request: 1)
+
+        XCTAssertEqual(provider.received.map(\.duration), [2.0, 1.0])
+        XCTAssertEqual(controller.lastOutcome, .transcribed("segundo", duration: 1.0))
+        XCTAssertEqual(keys.calls, [.read], "no read for later clips")
+    }
+
+    func testClipsArrivingDuringTheReadWaitForThatSameRead() {
+        consent.grant()
+        consent.confirmFirstSend()
+        queue.holds = true
+        let audio = CapturedAudio(samples: Synthetic.tone(seconds: 1.0).flatMap(\.samples), sampleRate: Synthetic.rate)
+        var reported: [String] = []
+
+        _ = gate.transcribe(audio) { reported.append((try? $0.get()) ?? "falha") }
+        let cancelled = gate.transcribe(audio) { _ in XCTFail("a cancelled clip reports nothing") }
+        _ = gate.transcribe(audio) { reported.append((try? $0.get()) ?? "falha") }
+        cancelled.cancel()
+        XCTAssertEqual(queue.pendingCount, 1, "one read for every waiting clip")
+        queue.drain()
+
+        XCTAssertEqual(keys.calls, [.read])
+        XCTAssertEqual(provider.received.count, 2, "the cancelled clip is never sent")
+        provider.complete(.success("a"))
+        provider.complete(.success("b"), request: 1)
+        XCTAssertEqual(reported, ["a", "b"])
+    }
+
+    func testMissingSavedKeyIsReadOnceAndLaterClipsFailFastUntilAnExplicitLoad() throws {
+        consent.grant()
+        try keys.delete() // never saved
+
+        recordAndStop()
+        recordAndStop(seconds: 1.0)
+
+        XCTAssertEqual(settings.keyStatus, .missing)
+        XCTAssertEqual(controller.lastOutcome, .discarded(.transcriptionUnavailable, duration: 1.0))
+        XCTAssertEqual(keys.reads, 1, "no automatic retry in this run")
+        XCTAssertTrue(confirmer.asked.isEmpty)
+        XCTAssertTrue(provider.received.isEmpty)
+
+        try keys.save(placeholderKey) // saved meanwhile, outside the app
+        loadKey()
+        XCTAssertEqual(keys.reads, 2, "the menu's load is the explicit retry")
+        XCTAssertEqual(settings.keyStatus, .loaded)
+    }
+
+    func testRefusedAutomaticReadIsNotRetriedButTheExplicitLoadStillIs() {
+        consent.grant()
+        keys.fail(.read, status: errSecInteractionNotAllowed)
+
+        recordAndStop()
+        XCTAssertEqual(controller.lastOutcome, .discarded(.transcriptionKeychainUnavailable, duration: 2.0))
+        recordAndStop(seconds: 1.0)
+
+        XCTAssertEqual(controller.lastOutcome, .discarded(.transcriptionKeychainUnavailable, duration: 1.0))
+        XCTAssertEqual(settings.keyStatus, .unavailable(KeychainError(status: errSecInteractionNotAllowed)))
+        XCTAssertEqual(keys.reads, 1)
+        var failures: [KeychainError?] = []
+        settings.loadKey { failures.append($0) }
+        XCTAssertEqual(keys.reads, 2)
+        XCTAssertEqual(failures, [KeychainError(status: errSecInteractionNotAllowed)])
+    }
+
+    func testRemovalDuringTheAutomaticReadRefusesTheClipAndKeepsTheKeyOutOfMemory() {
+        consent.grant()
+        queue.holds = true
+        recordAndStop()
+
+        settings.removeKey { XCTAssertNil($0) }
+        XCTAssertEqual(controller.lastOutcome, .discarded(.transcriptionUnavailable, duration: 2.0))
+        queue.drain()
+
+        XCTAssertEqual(keys.calls, [.read, .delete])
+        XCTAssertEqual(settings.keyStatus, .missing, "the overtaken read never filled memory")
+        XCTAssertTrue(confirmer.asked.isEmpty)
+        XCTAssertTrue(provider.received.isEmpty)
+    }
+
+    func testRevocationDuringTheAutomaticReadRefusesTheClipAndKeepsTheKeyOutOfMemory() {
+        consent.grant()
+        queue.holds = true
+        recordAndStop()
+
+        settings.revokeConsent()
+        XCTAssertEqual(controller.lastOutcome, .discarded(.transcriptionNotAuthorized, duration: 2.0))
+        queue.drain()
+
+        XCTAssertEqual(keys.calls, [.read])
+        XCTAssertEqual(settings.keyStatus, .notLoaded, "the read the clip asked for counts for nothing")
+        XCTAssertTrue(confirmer.asked.isEmpty)
+        XCTAssertTrue(provider.received.isEmpty)
+    }
+
+    func testCancelOrDeadlineDuringTheAutomaticReadReportsAndSendsNothing() {
+        consent.grant()
+        queue.holds = true
+        recordAndStop()
+        controller.cancel()
+        recordAndStop(seconds: 1.0) // joins the same read
+        scheduler.advance(by: 30)
+        XCTAssertEqual(controller.lastOutcome, .discarded(.transcriptionTimedOut, duration: 1.0))
+        var changes = 0
+        controller.onChange = { changes += 1 }
+
+        queue.drain()
+
+        XCTAssertEqual(keys.calls, [.read])
+        XCTAssertEqual(settings.keyStatus, .loaded, "the read may finish")
+        XCTAssertTrue(confirmer.asked.isEmpty)
+        XCTAssertTrue(provider.received.isEmpty)
+        XCTAssertEqual(changes, 0, "nothing reported after the session ended")
+    }
+
+    func testNoAutomaticReadAfterARemovalInThisRun() {
+        keys.fail(.delete, status: errSecAuthFailed)
+        settings.removeKey { XCTAssertEqual($0, KeychainError(status: errSecAuthFailed)) }
+        XCTAssertEqual(settings.keyStatus, .notLoaded)
         consent.grant()
 
         recordAndStop()
 
-        XCTAssertTrue(confirmer.asked.isEmpty)
-        XCTAssertTrue(provider.received.isEmpty)
-        XCTAssertEqual(keys.calls, [], "a saved key is neither looked up nor read unless the user loads it")
-        XCTAssertEqual(settings.keyStatus, .notLoaded)
+        XCTAssertEqual(keys.calls, [.delete], "the removed key is not read back")
         XCTAssertEqual(controller.lastOutcome, .discarded(.transcriptionKeyNotLoaded, duration: 2.0))
         XCTAssertEqual(
             controller.lastOutcome?.message, "Chave de API não carregada nesta execução — áudio descartado (2,0 s)"
@@ -121,7 +256,7 @@ final class ConsentGateTests: XCTestCase {
         XCTAssertEqual(keys.calls, [.read], "no lookup or read per clip, before or after the question")
     }
 
-    func testLoadRunsOnTheKeychainQueueAndAClipStoppedMeanwhileDoesNotWaitForIt() {
+    func testLoadRunsOnTheKeychainQueueAndAClipStoppedMeanwhileWaitsForThatSameRead() {
         consent.grant()
         queue.holds = true
 
@@ -131,14 +266,13 @@ final class ConsentGateTests: XCTestCase {
         XCTAssertEqual(settings.keyStatus, .notLoaded)
         recordAndStop()
 
-        XCTAssertEqual(controller.phase, .idle, "a clip never waits on the keychain")
-        XCTAssertEqual(controller.lastOutcome, .discarded(.transcriptionKeyNotLoaded, duration: 2.0))
+        XCTAssertEqual(controller.phase, .processing)
+        XCTAssertEqual(queue.pendingCount, 1, "the clip joins the load in flight")
         queue.drain()
         XCTAssertEqual(keys.calls, [.read])
         XCTAssertFalse(settings.isWaitingForKeychain)
         XCTAssertEqual(settings.keyStatus, .loaded)
-        recordAndStop(seconds: 1.0)
-        XCTAssertEqual(confirmer.asked, [1.0])
+        XCTAssertEqual(confirmer.asked, [2.0])
     }
 
     func testLoadThatFindsNoSavedKeyDiscardsAsNotConfigured() throws {
@@ -833,20 +967,21 @@ final class CloudPipelineTests: XCTestCase {
 
     // MARK: The real Keychain store over a SecItem double: count every operation
 
-    func testAppCompositionReadsOnlyTheAppItemOnceOnAnExplicitLoadAndNeverPerClip() async throws {
+    func testAppCompositionReadsOnlyTheAppItemOnceOnTheFirstClipAndNeverAgain() async throws {
         let (keychain, store) = appKeychainItem()
         let transport = FakeTransport(status: 200, body: #"{"text":"Ditado sintético."}"#)
         let pipeline = cloud(transport, store, activeConsent())
         XCTAssertTrue(keychain.calls.isEmpty, "composing the cloud path touches nothing")
+        pipeline.settings.grantConsent()
+        XCTAssertTrue(keychain.calls.isEmpty, "nor do the settings until a clip needs the key")
 
-        let (notLoaded, discarded) = process(pipeline)
-        await fulfillment(of: [discarded], timeout: 5)
-        XCTAssertEqual(notLoaded.lastOutcome, .discarded(.transcriptionKeyNotLoaded, duration: 2.0))
-        XCTAssertTrue(keychain.calls.isEmpty, "recording and stopping never touch the keychain")
-        XCTAssertTrue(transport.requests.isEmpty)
+        for seconds in [2.0, 1.0, 1.5] {
+            let (controller, ended) = process(pipeline, seconds: seconds)
+            await fulfillment(of: [ended], timeout: 5)
+            XCTAssertEqual(controller.lastOutcome, .transcribed("Ditado sintético.", duration: seconds))
+        }
 
-        pipeline.settings.loadKey { XCTAssertNil($0) }
-        XCTAssertEqual(keychain.calls.map(\.operation), ["copy"])
+        XCTAssertEqual(keychain.calls.map(\.operation), ["copy"], "one read on the first clip, none after")
         let query = try XCTUnwrap(keychain.calls.first?.query)
         XCTAssertEqual(query[kSecClass as String] as? String, kSecClassGenericPassword as String)
         XCTAssertEqual(query[kSecAttrService as String] as? String, KeychainAPIKeyStore.defaultService)
@@ -854,18 +989,52 @@ final class CloudPipelineTests: XCTestCase {
         XCTAssertEqual(query[kSecMatchLimit as String] as? String, kSecMatchLimitOne as String)
         XCTAssertEqual(query[kSecReturnData as String] as? Bool, true)
         XCTAssertEqual(pipeline.settings.keyStatus, .loaded)
+        XCTAssertEqual(transport.requests.count, 3)
+        for request in transport.requests {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer placeholder-key-for-tests")
+        }
+    }
+
+    func testAbsentItemWithTheRealStoreIsReadOnceAndNotRetriedAutomatically() async {
+        let keychain = FakeKeychain()
+        let store = KeychainAPIKeyStore(
+            service: KeychainAPIKeyStore.defaultService, account: "default", keychain: keychain.functions
+        )
+        let transport = FakeTransport(status: 200, body: #"{"text":"nunca"}"#)
+        let pipeline = cloud(transport, store, activeConsent())
 
         for seconds in [2.0, 1.0] {
             let (controller, ended) = process(pipeline, seconds: seconds)
             await fulfillment(of: [ended], timeout: 5)
-            XCTAssertEqual(controller.lastOutcome, .transcribed("Ditado sintético.", duration: seconds))
+            XCTAssertEqual(controller.lastOutcome, .discarded(.transcriptionUnavailable, duration: seconds))
         }
 
-        XCTAssertEqual(keychain.calls.count, 1, "two clips sent, no further keychain call")
-        XCTAssertEqual(transport.requests.count, 2)
-        for request in transport.requests {
-            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer placeholder-key-for-tests")
+        XCTAssertEqual(keychain.calls.map(\.operation), ["copy"])
+        XCTAssertEqual(pipeline.settings.keyStatus, .missing)
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testDeniedAutomaticReadWithTheRealStoreIsNotRetriedUntilAnExplicitLoad() async {
+        let (keychain, store) = appKeychainItem()
+        let transport = FakeTransport(status: 200, body: #"{"text":"Ditado sintético."}"#)
+        let pipeline = cloud(transport, store, activeConsent())
+        keychain.forcedStatus = errSecAuthFailed // the user denied the system's access dialog
+
+        for seconds in [2.0, 1.0] {
+            let (denied, discarded) = process(pipeline, seconds: seconds)
+            await fulfillment(of: [discarded], timeout: 5)
+            XCTAssertEqual(denied.lastOutcome, .discarded(.transcriptionKeychainUnavailable, duration: seconds))
         }
+        XCTAssertEqual(keychain.calls.count, 1, "a denied read is not retried by the next clip")
+
+        keychain.forcedStatus = nil
+        pipeline.settings.loadKey { XCTAssertNil($0) }
+        let (allowed, ended) = process(pipeline)
+        await fulfillment(of: [ended], timeout: 5)
+
+        XCTAssertEqual(allowed.lastOutcome, .transcribed("Ditado sintético.", duration: 2.0))
+        XCTAssertEqual(keychain.calls.map(\.operation), ["copy", "copy"])
+        XCTAssertEqual(transport.requests.count, 1)
     }
 
     func testDeniedThenAllowedLoadWithTheRealStoreCountsOneReadPerExplicitLoad() async {
@@ -1056,42 +1225,38 @@ final class CloudPipelineTests: XCTestCase {
         XCTAssertEqual(controller.lastOutcome, .discarded(.transcriptionNotAuthorized, duration: 2.0))
     }
 
-    func testAnExplicitLoadWaitsOnTheKeychainQueueButClipsNeverDo() async {
+    func testAClipWaitsForTheReadOnTheKeychainQueueAndLaterClipsAddNothingToIt() async {
         let transport = FakeTransport(status: 200, body: #"{"text":"Ditado sintético."}"#)
         let keys = FakeKeyStore(placeholderKey)
         let queue = ManualKeychainQueue()
         queue.holds = true
         let pipeline = cloud(transport, keys, activeConsent(), queue: queue)
 
-        pipeline.settings.loadKey { XCTAssertNil($0) }
-        XCTAssertEqual(queue.pendingCount, 1)
-        let (waiting, discarded) = process(pipeline)
-        await fulfillment(of: [discarded], timeout: 5)
-        XCTAssertEqual(waiting.lastOutcome, .discarded(.transcriptionKeyNotLoaded, duration: 2.0))
-        XCTAssertEqual(queue.pendingCount, 1, "the clip added nothing to the keychain queue")
-
+        let (waiting, ended) = process(pipeline)
+        XCTAssertEqual(queue.pendingCount, 1, "the first clip asks for one read")
+        XCTAssertEqual(waiting.phase, .processing)
+        XCTAssertEqual(keys.calls, [])
+        XCTAssertTrue(transport.requests.isEmpty)
         queue.drain()
-        let (controller, ended) = process(pipeline)
         await fulfillment(of: [ended], timeout: 5)
+        XCTAssertEqual(waiting.lastOutcome, .transcribed("Ditado sintético.", duration: 2.0))
 
-        XCTAssertEqual(queue.pendingCount, 0)
+        let (controller, done) = process(pipeline)
+        XCTAssertEqual(queue.pendingCount, 0, "a later clip adds nothing to the keychain queue")
+        await fulfillment(of: [done], timeout: 5)
+
         XCTAssertEqual(keys.calls, [.read])
         XCTAssertEqual(controller.lastOutcome, .transcribed("Ditado sintético.", duration: 2.0))
+        XCTAssertEqual(transport.requests.count, 2)
     }
 
-    func testDefaultCompositionTouchesTheKeychainOnlyOffTheMainThreadAndOnlyOnce() async {
+    func testDefaultCompositionReadsOnTheFirstClipOffTheMainThreadAndOnlyOnce() async {
         let transport = FakeTransport(status: 200, body: #"{"text":"Ditado sintético."}"#)
         let keys = FakeKeyStore(placeholderKey)
         let cloud = CloudTranscription.openAI(
             keys: keys, consent: activeConsent(), confirmFirstSend: FakeConfirmer().confirmation, transport: transport
         )
 
-        let loaded = expectation(description: "key loaded")
-        cloud.settings.loadKey { failure in
-            XCTAssertNil(failure)
-            loaded.fulfill()
-        }
-        await fulfillment(of: [loaded], timeout: 5)
         for _ in 0..<2 {
             let (controller, ended) = process(cloud)
             XCTAssertEqual(controller.phase, .processing)

@@ -15,7 +15,7 @@ enum CloudDialogs {
         alert.messageText = "Chave de API da OpenAI"
         alert.informativeText = """
             A chave fica no Keychain deste Mac e, nesta execução, em memória; nunca aparece no \
-            menu nem em logs. Nas próximas execuções, use “Carregar chave salva do Keychain”.
+            menu nem em logs. Nas próximas execuções, ela é lida do Keychain uma vez, no primeiro envio.
 
             Salvar a chave não autoriza o envio de áudio: a autorização é um passo separado, \
             em “Autorizar envio à OpenAI…”.

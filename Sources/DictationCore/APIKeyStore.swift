@@ -2,8 +2,8 @@ import Foundation
 import Security
 
 /// Where the user's API key lives. Implementations never log, print or describe the key. Every
-/// call may wait on a system dialog, so only `CloudSettings` calls them, on the keychain queue and
-/// only on the user's explicit load, save or removal.
+/// call may wait on a system dialog, so only `CloudSettings` calls them, on the keychain queue: on
+/// the user's explicit load, save or removal, and once per run for the first clip that needs the key.
 public protocol APIKeyStore: Sendable {
     /// The stored key, or nil when there is none. May show the system keychain authorization dialog.
     func read() throws -> OpenAIAPIKey?
@@ -29,16 +29,16 @@ public struct KeychainError: Error, Equatable, Sendable, CustomStringConvertible
     }
 }
 
-/// This run's API key, as the last explicit load, save or removal left it. The Keychain is never
-/// consulted just to tell: a failure is its own case and never reads as a missing key.
+/// This run's API key, as the last read, save or removal left it. The Keychain is never consulted
+/// just to tell: a failure is its own case and never reads as a missing key.
 public enum APIKeyStatus: Equatable, Sendable {
-    /// Nothing in memory: no key was saved or loaded in this run. A saved key may exist.
+    /// Nothing in memory: no key was saved or read in this run, or it was removed. A saved key may exist.
     case notLoaded
-    /// In memory for this run, after an explicit save or load; clips use it without the Keychain.
+    /// In memory for this run, after a save or a read; clips use it without the Keychain.
     case loaded
-    /// The explicit load found no saved key, or the removal deleted it.
+    /// A read found no saved key, or the removal deleted it.
     case missing
-    /// The keychain refused the explicit load (locked, access denied, damaged item): a key may exist.
+    /// The keychain refused the read (locked, access denied, damaged item): a key may exist.
     case unavailable(KeychainError)
 }
 

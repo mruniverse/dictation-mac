@@ -39,6 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     )
 
     private var statusItem: NSStatusItem?
+    /// Notification for an unchosen discard, automatic copy of a transcript; made at launch only.
+    private var feedback: OutcomeFeedback?
     private let phaseItem = AppDelegate.infoItem()
     private let outcomeItem = AppDelegate.infoItem()
     private lazy var startItem = actionItem("Iniciar", #selector(startCapture))
@@ -54,6 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var revokeItem = actionItem("Revogar autorização de envio", #selector(revokeConsent))
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let feedback = OutcomeFeedback(notifier: SystemNotifier(), clipboard: GeneralPasteboard())
+        feedback.onChange = { [weak self] in self?.render() }
+        self.feedback = feedback
         let cloudMenu = NSMenu()
         cloudMenu.autoenablesItems = false
         for item in [keyStatusItem, consentStatusItem, .separator(), loadKeyItem, setKeyItem, removeKeyItem, .separator(), grantItem, revokeItem] {
@@ -65,7 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = self
-        for item in [phaseItem, outcomeItem, .separator(), startItem, stopItem, cancelItem, copyItem, .separator(), cloudItem, .separator()] {
+        for item in [phaseItem, outcomeItem, .separator(), startItem, stopItem, cancelItem, copyItem, feedback.autoCopyItem, .separator(), cloudItem, .separator()] {
             menu.addItem(item)
         }
         menu.addItem(NSMenuItem(title: "Sair", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -90,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Shows this run's key status as it is in memory; opening the menu never touches the Keychain.
     func menuWillOpen(_ menu: NSMenu) {
+        feedback?.menuOpened()
         render()
     }
 
@@ -108,8 +114,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Cloud settings
 
-    /// The only read of the saved key: once, on this click, for this run. The system may ask to
-    /// allow it; the app never asks for "Sempre Permitir".
+    /// Explicit read of the saved key for this run — also the retry after the first clip's
+    /// automatic read found no key or was refused. The system may ask to allow it.
     @objc private func loadAPIKey() {
         settings.loadKey { [weak self] failure in
             guard let failure else { return }
@@ -145,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.grantConsent()
     }
 
-    /// Takes effect at once: a clip on its way — question, lookup or request — is discarded unsent.
+    /// Takes effect at once: a clip on its way — waiting for the key, question or request — is discarded unsent.
     @objc private func revokeConsent() {
         settings.revokeConsent()
     }
@@ -157,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Rendering
 
     private func render() {
+        feedback?.observe(controller.lastOutcome) // acts once per new outcome
         let phase = controller.phase
         let (symbol, label): (String, String) = switch phase {
         case .idle: ("mic", "Pronto")
@@ -164,7 +171,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .recording: ("record.circle", "Gravando…")
         case .processing: ("hourglass", "Processando…")
         }
-        statusItem?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Dictation Mac: \(label)")
+        let shown = phase == .idle && feedback?.needsAttention == true ? "exclamationmark.triangle" : symbol
+        statusItem?.button?.image = NSImage(systemSymbolName: shown, accessibilityDescription: "Dictation Mac: \(label)")
         phaseItem.title = label
         outcomeItem.title = Self.abbreviated(controller.lastOutcome?.message ?? "")
         outcomeItem.isHidden = controller.lastOutcome == nil
