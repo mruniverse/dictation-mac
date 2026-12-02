@@ -41,7 +41,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         selection: inputDeviceSelection,
         isIdle: { [weak self] in self?.controller.phase == .idle }
     )
-    private lazy var hotKeySettings = HotKeySettings(capture: controller, scheduler: MainQueueScheduler())
+    private lazy var hotKeySettings = HotKeySettings(
+        capture: controller, scheduler: MainQueueScheduler(), preferences: UserDefaults.standard
+    )
 
     private var statusItem: NSStatusItem?
     private let phaseItem = AppDelegate.infoItem()
@@ -103,6 +105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.onChange = { [weak self] in self?.render() }
         hotKeySettings.onChange = { [weak self] in self?.render() }
         inputDeviceSelection.onChange = { [weak self] in self?.render() }
+        // A shortcut that could not be turned on must not fail silently.
+        hotKeySettings.onProblem = { _ in NSSound.beep() }
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -112,12 +116,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.hotKeySettings.resume() }
+            }
+        }
         render()
         settings.refreshKeyStatus()
+        hotKeySettings.restore()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        hotKeySettings.disable()
+        hotKeySettings.shutdown()
         controller.cancel()
     }
 

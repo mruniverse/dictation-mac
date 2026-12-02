@@ -312,6 +312,90 @@ final class PushToTalkTests: XCTestCase {
         XCTAssertTrue(capture.proposals.isEmpty)
     }
 
+    func testActivationWithTheKeyObservedUpArmsSoTheFirstHoldRecordsUnderTheSameWatchdog() {
+        let capture = PushToTalkCaptureFake()
+        let scheduler = FakeScheduler()
+        let subject = PushToTalk(capture: capture, scheduler: scheduler, maximumHold: 5)
+        let registration = UUID()
+
+        subject.activate(registration: registration, keyIsDown: false)
+
+        XCTAssertTrue(subject.isArmed)
+        XCTAssertFalse(subject.isPressed)
+        subject.receive(.pressed, registration: registration)
+        XCTAssertEqual(capture.proposals.count, 1, "the first hold after activating records")
+        guard let id = capture.sessionID else { return XCTFail("Expected an owned session") }
+        subject.receive(.pressed, registration: registration)
+        XCTAssertEqual(capture.proposals.count, 1, "a repeat while held starts nothing")
+        capture.phase = .recording
+        scheduler.advance(by: 5)
+        XCTAssertEqual(capture.cancellations, [id], "the hold limit still discards")
+        XCTAssertTrue(capture.stops.isEmpty)
+        subject.receive(.released, registration: registration)
+        XCTAssertTrue(capture.stops.isEmpty, "a release after the limit submits nothing")
+    }
+
+    func testActivationWithTheKeyDownOrNotObservedStillRequiresARelease() {
+        for keyIsDown in [true, nil] as [Bool?] {
+            let capture = PushToTalkCaptureFake()
+            let subject = PushToTalk(capture: capture, scheduler: FakeScheduler())
+            let registration = UUID()
+            if let keyIsDown { subject.activate(registration: registration, keyIsDown: keyIsDown) }
+            else { subject.activate(registration: registration) }
+            XCTAssertFalse(subject.isArmed)
+
+            subject.receive(.pressed, registration: registration)
+            XCTAssertTrue(capture.proposals.isEmpty, "keyIsDown: \(String(describing: keyIsDown))")
+            subject.receive(.released, registration: registration)
+            subject.receive(.pressed, registration: registration)
+            XCTAssertEqual(capture.proposals.count, 1)
+        }
+    }
+
+    func testReactivationWithTheKeyObservedUpDiscardsTheOldHoldAndClearsItsLatch() {
+        let capture = PushToTalkCaptureFake()
+        let subject = PushToTalk(capture: capture, scheduler: FakeScheduler(), maximumHold: 5)
+        let old = UUID()
+        let next = UUID()
+        subject.activate(registration: old, keyIsDown: false)
+        subject.receive(.pressed, registration: old)
+        guard let held = capture.sessionID else { return XCTFail("Expected an owned session") }
+
+        subject.activate(registration: next, keyIsDown: false)
+
+        XCTAssertEqual(capture.cancellations, [held])
+        XCTAssertTrue(capture.stops.isEmpty)
+        XCTAssertFalse(subject.isPressed)
+        XCTAssertTrue(subject.isArmed)
+        subject.receive(.released, registration: old)
+        subject.receive(.pressed, registration: old)
+        XCTAssertEqual(capture.proposals.count, 1, "the old registration stays dead")
+        subject.receive(.pressed, registration: next)
+        XCTAssertEqual(capture.proposals.count, 2)
+    }
+
+    func testAnArmedActivationStillHonoursTheBlockAndAnInvalidHoldLimit() {
+        let capture = PushToTalkCaptureFake()
+        let gate = PushToTalkBlock()
+        gate.isBlocked = true
+        let subject = PushToTalk(capture: capture, scheduler: FakeScheduler(), blocked: { gate.isBlocked })
+        let registration = UUID()
+        subject.activate(registration: registration, keyIsDown: false)
+        subject.receive(.pressed, registration: registration)
+        XCTAssertTrue(capture.proposals.isEmpty)
+        gate.isBlocked = false
+        subject.receive(.pressed, registration: registration)
+        XCTAssertTrue(capture.proposals.isEmpty, "the blocked hold needs a fresh release")
+
+        for maximumHold in [0, .infinity, 31] as [TimeInterval] {
+            let capture = PushToTalkCaptureFake()
+            let subject = PushToTalk(capture: capture, scheduler: FakeScheduler(), maximumHold: maximumHold)
+            subject.activate(registration: registration, keyIsDown: false)
+            subject.receive(.pressed, registration: registration)
+            XCTAssertTrue(capture.proposals.isEmpty, "\(maximumHold)")
+        }
+    }
+
     func testPressProposesTheMonotonicDeadlineOfTheGesture() {
         let capture = PushToTalkCaptureFake()
         let clock = PushToTalkTestClock()
