@@ -81,7 +81,10 @@ final class OutcomeFeedbackTests: XCTestCase {
 
         clock += 0.25 // exactly 2 s after the notified one
         session(.discarded(.silent, duration: 1.3))
-        XCTAssertEqual(notifier.posts.map(\.body), ["Silêncio — áudio descartado (1,0 s)", "Silêncio — áudio descartado (1,3 s)"])
+        XCTAssertEqual(notifier.posts.map(\.body), [
+            Outcome.discarded(.silent, duration: 1.0).message,
+            Outcome.discarded(.silent, duration: 1.3).message,
+        ])
         session(.discarded(.tooShort, duration: 0.2))
         XCTAssertEqual(notifier.posts.count, 3, "another reason is not coalesced")
     }
