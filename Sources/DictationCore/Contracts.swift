@@ -84,6 +84,9 @@ public enum TranscriptionError: Error, Equatable, Sendable {
     case declined
     /// No credential configured; nothing was sent.
     case missingCredential
+    /// No key in memory for this run and no read to wait for: this run's automatic read was already
+    /// spent, or a save or removal came first. Nothing was sent.
+    case credentialNotLoaded
     /// The keychain refused the lookup or the read (locked, access denied, damaged item): whether
     /// a key exists is unknown, so this is never reported as a missing key. Nothing was sent.
     case credentialUnavailable
@@ -122,6 +125,7 @@ public enum DiscardReason: Equatable, Sendable {
     case tooShort
     case silent
     case transcriptionUnavailable
+    case transcriptionKeyNotLoaded
     case transcriptionKeychainUnavailable
     case transcriptionNotAuthorized
     case transcriptionDeclined
@@ -158,6 +162,7 @@ extension DiscardReason {
         case .consentRequired: .transcriptionNotAuthorized
         case .declined: .transcriptionDeclined
         case .missingCredential: .transcriptionUnavailable
+        case .credentialNotLoaded: .transcriptionKeyNotLoaded
         case .credentialUnavailable: .transcriptionKeychainUnavailable
         case .unauthorized: .transcriptionUnauthorized
         case .rateLimited: .transcriptionRateLimited
@@ -176,6 +181,7 @@ extension DiscardReason {
         case .tooShort: "Gravação curta demais — áudio descartado"
         case .silent: "Silêncio — áudio descartado"
         case .transcriptionUnavailable: "Transcrição não configurada — áudio descartado"
+        case .transcriptionKeyNotLoaded: "Chave de API não carregada nesta execução — áudio descartado"
         case .transcriptionKeychainUnavailable: "Keychain não liberou a chave de API — áudio descartado"
         case .transcriptionNotAuthorized: "Envio à OpenAI não autorizado — áudio descartado"
         case .transcriptionDeclined: "Envio recusado — áudio descartado"
